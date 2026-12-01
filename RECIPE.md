@@ -140,6 +140,29 @@ Top to bottom:
   diff: a `← Files` back link and the path, then 20px monospace rows, hunk headers
   on `raised`, added lines on `ansi2` at 9%, removed on `ansi1` at 9%, line
   numbers in a 34px `dim` column, in that same strip and at the same height.
+  Lines can be selected whole: press one, drag or Shift+click to extend (rows on
+  `selection`), `Cmd+A` for all; `Cmd+C` copies them without their `+`/`-` and
+  shows `Copied N lines`. The list's box finds the line under the pointer from
+  the list's scroll offset, since virtual list rows can't take handlers.
+  Uncommitted files also get a 14px checkbox before the status letter (`accent`
+  when ticked) and a `Discard` link in `ansi1` at the row's end; the files line
+  adds `Discard N selected` (when any are ticked) and `Discard all` (`Discard N
+  shown` past 500). Backspace or Delete discards the ticked files. Shift+click
+  ticks the range from the last clicked file, Cmd+click ticks one, Esc clears the
+  ticks. Up/Down move through the files and open each diff (the current row has
+  a `border` outline); Shift+Up/Down extend the ticked range. Each opens a
+  danger dialog, then `git restore --source=HEAD --staged --worktree -- <paths>`
+  and, for untracked files, `git clean -f -- <paths>`; the diff closes and the
+  ticks clear.
+- **The diff is a third section**: with a file open the strip splits, details and
+  files above (35%), the file's diff below with its path and a `×` that closes
+  it. The open file's row is on `selected`; clicking it again closes the diff.
+  A 6px handle between them (`accent` on hover) drags the split; releasing
+  saves it to `setShared("git-graph.diffFiles", …)`, a double-click goes back
+  to 35%. The diff keeps at least 60px.
+- **Opening a repository from another mod**: `setShared("git-graph.open",
+  { path, at: Date.now() })` loads that repository's graph, as a Manygit row
+  does; a new `at` asks again.
 - **In place of the table**: centered, a 46px `raised` tile with a 22px icon, a
   14px semibold title and a 12px `muted` line: `No folder`, `Not a git repository`
   (`<folder, ~-shortened> isn't inside a git repository, and holds none within N

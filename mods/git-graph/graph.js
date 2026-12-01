@@ -2,7 +2,7 @@
 // commit) for the focused pane's repository, or `props.folder` when opened as
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { spaces, panes, focused, layout, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
@@ -144,11 +144,12 @@ export class Graph {
     this.folder = props()?.folder ?? null;
     // A scrollbar finds its list by name: each copy (panel, pane) needs its own.
     this.listId = `graph-rows-${Math.random().toString(36).slice(2)}`;
-    this.diffId = `${this.listId}-diff`;
+    this.diffId = `${this.listId}-diff`; this.diffScroll = VirtualListScrollHandle.new();
     this.all = true; this.remotes = true; this.wide = false; this.graphMax = 160; this.scale = null;
-    this.watchToken = 0; this.seenChange = shared("git-graph.changed");
+    this.watchToken = 0; this.seenChange = shared("git-graph.changed"); this.seenOpen = shared("git-graph.open")?.at;
     this.cols = withDefaults(); this.drag = null;
     this.detail = Number(shared("git-graph.details")) || 0; this.seenDetail = this.detail;
+    this.filesH = Number(shared("git-graph.diffFiles")) || 0;
     this.seen = new Map(); this.commitDetails = new Map();
     // Fetch all: its progress for one Manygit folder, and each repository's last failure.
     this.fetchAll = null; this.fetchErrors = new Map();
@@ -446,6 +447,11 @@ export class Graph {
   moveDrag(e, cx) {
     const d = this.drag;
     if (!d) return;
+    if (d.axis === "split") {
+      const h = Math.round(d.from + (e.position.y - d.y) / this.unit());
+      if (h !== this.filesH) { this.filesH = h; d.moved = true; cx.notify(); }
+      return;
+    }
     if (d.axis === "y") {
       const h = this.clampDetail(d.from - (e.position.y - d.y) / this.unit());
       if (h !== this.detail) { this.detail = h; d.moved = true; cx.notify(); }
@@ -459,7 +465,7 @@ export class Graph {
     const d = this.drag;
     if (!d) return;
     this.drag = null;
-    if (d.moved) { if (d.axis === "y") this.saveDetail(); else this.saveColumns(); }
+    if (d.moved) { if (d.axis === "split") setShared("git-graph.diffFiles", this.filesH); else if (d.axis === "y") this.saveDetail(); else this.saveColumns(); }
     cx.notify();
   }
 
@@ -540,7 +546,7 @@ export class Graph {
 
   pick(commit, cx) {
     if (this.selected === commit.hash) { this.selected = null; this.details = null; this.diff = null; cx.notify(); return; }
-    this.selected = commit.hash; this.details = null; this.diff = null;
+    this.selected = commit.hash; this.details = null; this.diff = null; this.checked = new Set(); this.fileAnchor = this.fileCursor = null;
     this.loadDetails(commit, cx);
     this.handle.focus();
     cx.notify();
@@ -573,7 +579,7 @@ export class Graph {
   }
 
   openDiff(commit, file, cx) {
-    this.diff = { path: file.path, rows: null, width: 300 };
+    this.diff = { path: file.path, rows: null, file, uncommitted: Boolean(commit.uncommitted) };
     const hash = commit.hash;
     cx.spawn(async (cx) => {
       let rows;
@@ -589,7 +595,7 @@ export class Graph {
         }
       } catch (e) { rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }]; }
       if (this.selected === hash && this.diff?.path === file.path) {
-        this.diff = { path: file.path, rows, width: Math.max(300, ...rows.map((r) => r.text.length * 6.6 + 60)) };
+        this.diff = { path: file.path, rows, file, uncommitted: Boolean(commit.uncommitted), width: Math.max(300, ...rows.map((r) => r.text.length * 6.6 + 60)) };
       }
       cx.notify();
     });
@@ -826,29 +832,26 @@ export class Graph {
     const top = h_flex().h(32).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(11.5);
     const close = div().id("graph-details-close").px(6).py(1).rounded(4).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { this.selected = null; this.details = null; this.diff = null; cx.notify(); }).child("×");
-    if (this.diff) {
-      const rows = this.diff.rows;
-      return v_flex().flex_none().h(this.detailHeight())
-        .child(grip)
-        .child(top.child(div().id("graph-diff-back").px(6).py(1).rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { this.diff = null; cx.notify(); }).child("← Files"))
-          .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.foreground).child(this.diff.path)).child(close))
-        .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
-          .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
-          .when(Boolean(rows), (e) => e.child(div().id(`${this.diffId}-x`).size_full().overflow_x_scrollbar()
-              .child(div().w_full().min_w(this.diff.width).h_full().child(v_virtual_list(this.diffId, rows.length, DIFF_ROW, (i) => String(i),
-                (range) => rows.slice(range.start, range.end).map((r) => this.diffRow(r, t))).size_full())))
-            .child(Scrollbar.vertical(this.diffId).viewport_from_layout().absolute().inset_0())));
-    }
     const title = commit.uncommitted ? "Uncommitted changes" : `Commit ${commit.hash.slice(0, 8)}`;
     const body = v_flex().id("graph-details").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).gap(4);
-    const pane = (content) => v_flex().flex_none().h(this.detailHeight())
+    // With a diff open the strip splits: details and files above, the diff below.
+    // The files part's height: dragged on the line above the diff, else 35% of the strip; the diff keeps 60px.
+    const height = this.detailHeight(), room = height - 6 - 32 - 6 - 32 - 60;
+    const filesH = Math.max(60, Math.min(room, this.filesH > 0 ? this.filesH : Math.round((height - 70) * 0.35)));
+    const splitGrip = div().id("graph-diff-grip").h(6).w_full().flex_none().border_t(1).border_color(t.border).cursor_row_resize().hover((s) => s.bg(t.accent))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count >= 2) { this.filesH = 0; setShared("git-graph.diffFiles", 0); cx.notify(); return; }
+        this.drag = { axis: "split", y: e.position.y, from: filesH };
+      });
+    const pane = (content) => v_flex().flex_none().h(height)
       .child(grip)
       .child(top.child(div().flex_1().text_color(t.muted).child(title))
         .when(Boolean(commit.uncommitted), (e) => e.child(div().id("graph-open-changes").px(6).py(1).rounded(4).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click(() => showChanges()).child("Open Changes")))
         .child(close))
-      .child(content);
+      .child(this.diff ? v_flex().flex_none().h(filesH).min_h(0).child(content) : content)
+      .when(Boolean(this.diff), (e) => e.child(splitGrip).child(this.diffSection(t, mono)));
     if (d?.error) return pane(body.child(div().text_color(t.ansi1).child(d.error)));
     const meta = (k, v, color) => h_flex().gap(8).text_size(11.5).child(div().w(64).flex_none().text_color(t.dim).child(k)).child(div().min_w(0).truncate().text_color(color ?? t.muted).child(v));
     // The history already has the header: it shows at once, and what git adds lands below it.
@@ -861,30 +864,133 @@ export class Graph {
     if (!d) return pane(head.child(div().pt(8).text_size(11.5).text_color(t.dim).child(commit.uncommitted ? "Loading…" : "Loading files…")));
     const add = d.files.reduce((n, f) => n + f.add, 0), del = d.files.reduce((n, f) => n + f.del, 0);
     const lines = commit.uncommitted ? "" : d.message.split("\n").slice(1).join("\n").trim();
+    // Uncommitted files can be ticked and discarded together; a press on these stays off the row.
+    this.checked ??= new Set();
+    const picked = d.files.filter((f) => this.checked.has(f.path));
+    const discard = (files) => openDialog({ type: "discardFiles", files: files.map((f) => ({ path: f.path, untracked: Boolean(f.untracked) })) }, this.ctx);
+    const link = (id, text, files) => div().id(id).px(6).py(1).rounded(4).text_size(11).text_color(t.ansi1).cursor_pointer().hover((s) => s.bg(t.raised))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); discard(files); }).child(text);
     return pane(head
       .when(Boolean(d.committer && d.committer !== d.author), (el) => el.child(meta("Committer", d.committer)))
       .when(Boolean(lines), (el) => el.child(v_flex().pt(6).children(lines.split("\n").map((line) => div().text_color(t.muted).child(line || " ")))))
       .child(h_flex().pt(8).pb(2).gap(8).items_center().text_size(11.5)
         .child(div().text_color(t.muted).child(count(d.files.length + d.more, "file")))
-        .when(add > 0 || del > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`))))
+        .when(add > 0 || del > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`)))
+        .when(Boolean(commit.uncommitted) && d.files.length > 0, (e) => e.child(div().flex_1())
+          .when(picked.length > 0, (el) => el.child(link("gf-discard-picked", `Discard ${picked.length} selected`, picked)))
+          .child(link("gf-discard-all", d.more ? `Discard ${d.files.length} shown` : "Discard all", d.files))))
       .children(d.files.map((f, i) => {
         const parts = f.path.split("/"), name = parts.pop();
         const sc = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked;
         return h_flex().id(`gf-${i}`).h(24).flex_none().px(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.openDiff(commit, f, cx))
+          .when(this.diff?.path === f.path, (e) => e.bg(t.selected))
+          .when(this.fileCursor === i, (e) => e.border_1().border_color(t.border))
+          .on_click((e, cx) => this.fileClick(commit, i, e, cx))
+          .when(Boolean(commit.uncommitted), (e) => e.child(div().id(`gf-check-${i}`).size(14).flex_none().rounded(3).border_1().flex().items_center().justify_center().text_size(10)
+            .border_color(this.checked.has(f.path) ? t.accent : t.border).bg(this.checked.has(f.path) ? t.accent : t.background).text_color(t.background)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); this.handle.focus(); this.fileAnchor = this.fileCursor = i; if (!this.checked.delete(f.path)) this.checked.add(f.path); cx.notify(); })
+            .child(this.checked.has(f.path) ? "✓" : "")))
           .child(div().w(12).flex_none().text_size(11).text_color(sc).child(f.status))
           .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().child(name)))
           .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
-          .when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
+          .when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)))
+          // Discard this file's uncommitted changes; the press stays off the row, so no diff opens.
+          .when(Boolean(commit.uncommitted), (e) => e.child(link(`gf-discard-${i}`, "Discard", [f])));
       }))
       .when(d.more > 0, (e) => e.child(div().text_size(11).text_color(t.dim).child(`and ${d.more} more`))));
   }
 
-  diffRow({ kind, number, text }, t) {
-    if (kind === "@") return div().w_full().px(12).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+  // The file list: click opens a diff, Shift+click ticks the range from the last file,
+  // Cmd+click ticks one; Up/Down move and open, Shift+Up/Down extend the ticked range.
+  tickRange(from, to) {
+    const files = this.details?.files ?? [];
+    this.checked = new Set(files.slice(Math.min(from, to), Math.max(from, to) + 1).map((f) => f.path));
+  }
+  fileClick(commit, i, e, cx) {
+    const f = this.details?.files?.[i];
+    if (!f) return;
+    this.handle.focus();
+    if (commit.uncommitted && e.modifiers.shift && this.fileAnchor !== null && this.fileAnchor !== undefined) { this.tickRange(this.fileAnchor, i); this.fileCursor = i; cx.notify(); return; }
+    this.fileAnchor = this.fileCursor = i;
+    if (commit.uncommitted && e.modifiers.platform) { if (!this.checked.delete(f.path)) this.checked.add(f.path); cx.notify(); return; }
+    if (this.diff?.path === f.path) { this.diff = null; cx.notify(); } else this.openDiff(commit, f, cx);
+  }
+  fileKey(e, cx) {
+    const files = this.details?.files, commit = this.commits[this.index.get(this.selected)];
+    if (!files?.length || !commit) return false;
+    const step = e.key === "down" ? 1 : e.key === "up" ? -1 : 0;
+    if (!step || e.modifiers.platform || e.modifiers.alt || e.modifiers.control) return false;
+    const at = this.fileCursor ?? files.findIndex((f) => f.path === this.diff?.path);
+    const next = at < 0 ? (step > 0 ? 0 : files.length - 1) : Math.max(0, Math.min(files.length - 1, at + step));
+    if (e.modifiers.shift) {
+      if (!commit.uncommitted) return false;
+      if (this.fileAnchor === null || this.fileAnchor === undefined) this.fileAnchor = at < 0 ? next : at;
+      this.fileCursor = next; this.tickRange(this.fileAnchor, next); cx.notify(); return true;
+    }
+    this.fileAnchor = this.fileCursor = next;
+    if (this.diff?.path !== files[next].path) this.openDiff(commit, files[next], cx); else cx.notify();
+    return true;
+  }
+
+  diffSection(t, mono) {
+    const rows = this.diff.rows;
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().h(32).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(11.5)
+        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.foreground).child(this.diff.path))
+        .child(div().id("graph-diff-close").px(6).py(1).rounded(4).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.diff = null; cx.notify(); }).child("×")))
+      .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
+        .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
+        // Rows can't take handlers, so the list's box finds the line under the pointer.
+        .on_mouse_down("left", (ev, cx) => this.diffPress(ev, cx))
+        .on_mouse_move((ev, cx) => this.diffDrag(ev, cx))
+        .on_mouse_up("left", () => { this.diffSelecting = false; })
+        .when(Boolean(rows), (e) => e.child(div().id(`${this.diffId}-x`).size_full().overflow_x_scrollbar()
+            .child(div().w_full().min_w(this.diff.width).h_full().child(v_virtual_list(this.diffId, rows.length, DIFF_ROW, (i) => String(i),
+              (range) => rows.slice(range.start, range.end).map((r, j) => this.diffRow(r, t, range.start + j))).track_scroll(this.diffScroll).size_full())))
+          .child(Scrollbar.vertical(this.diffId).viewport_from_layout().absolute().inset_0())));
+  }
+
+  diffRow({ kind, number, text }, t, i) {
+    const sel = this.diff?.sel, picked = Boolean(sel) && i >= Math.min(sel.from, sel.to) && i <= Math.max(sel.from, sel.to);
+    if (kind === "@") return div().w_full().px(12).h(DIFF_ROW).flex_none().truncate().bg(picked ? t.selection : t.raised).text_color(t.dim).child(text);
     return h_flex().w_full().h(DIFF_ROW).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .when(picked, (e) => e.bg(t.selection))
       .child(div().w(34).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
+  }
+
+  // Whole-line selection in the diff: press a line, drag or Shift+click to extend, Cmd+C copies.
+  diffLine(e) {
+    const rows = this.diff?.rows;
+    if (!rows || !e.local_position) return null;
+    const y = e.local_position.y / this.unit() + this.diffScroll.offset().y;
+    return Math.max(0, Math.min(rows.length - 1, Math.floor(y / DIFF_ROW)));
+  }
+  diffPress(e, cx) {
+    const i = this.diffLine(e);
+    if (i === null) return;
+    this.handle.focus();
+    const sel = this.diff.sel;
+    this.diff.sel = e.modifiers.shift && sel ? { from: sel.from, to: i } : { from: i, to: i };
+    this.diffSelecting = true;
+    cx.notify();
+  }
+  diffDrag(e, cx) {
+    if (!this.diffSelecting || !this.diff?.sel) return;
+    if (e.pressed_button !== "left") { this.diffSelecting = false; return; }
+    const i = this.diffLine(e);
+    if (i !== null && i !== this.diff.sel.to) { this.diff.sel = { ...this.diff.sel, to: i }; cx.notify(); }
+  }
+  copyDiff(cx) {
+    const d = this.diff;
+    if (!d?.rows || !d.sel) return false;
+    const rows = d.rows.slice(Math.min(d.sel.from, d.sel.to), Math.max(d.sel.from, d.sel.to) + 1);
+    cx.write_to_clipboard(rows.map((r) => (r.kind === "@" || !r.kind || r.text !== " " ? r.text : "")).join("\n"));
+    notify({ title: `Copied ${count(rows.length, "line")}`, level: "success", timeout: 1500 });
+    return true;
   }
 
   empty(t) {
@@ -904,6 +1010,16 @@ export class Graph {
 
   render(cx) {
     if (this.key() !== this.context) this.refresh(cx);
+    // Another mod asks for a repository with setShared("git-graph.open", { path, at: Date.now() }).
+    const asked = shared("git-graph.open");
+    if (asked?.at !== this.seenOpen) {
+      this.seenOpen = asked?.at;
+      if (typeof asked?.path === "string" && asked.path) {
+        const { workspace, statuses, cwd, on } = this;
+        this.reset(); Object.assign(this, { workspace, statuses, cwd, on, opened: asked.path, state: "loading" });
+        this.refresh(cx);
+      }
+    }
     const changed = shared("git-graph.changed");
     const savedCols = shared("git-graph.columns"), seen = JSON.stringify(savedCols ?? null);
     if (!this.drag && seen !== this.seenCols) { this.seenCols = seen; this.cols = withDefaults(savedCols); }
@@ -912,7 +1028,7 @@ export class Graph {
     const fetched = shared("git-graph.fetched");
     if (fetched?.at !== this.seenFetched) { this.seenFetched = fetched?.at; if (fetched?.root) this.fetchErrors.delete(fetched.root); }
     // After an action (here, or from a Manygit row's menu) the graph or the list reads again.
-    if (changed !== this.seenChange) { this.seenChange = changed; if (this.root || this.state === "workspace") this.refresh(cx); }
+    if (changed !== this.seenChange) { this.seenChange = changed; if (this.diff?.uncommitted) this.diff = null; this.checked = new Set(); this.fileAnchor = this.fileCursor = null; if (this.root || this.state === "workspace") this.refresh(cx); }
     // New settings: a depth searches again, tags read every row again.
     const setting = `${depthSetting()} ${tagsShown()}`;
     if (setting !== this.seenSetting) { const first = this.seenSetting === undefined; this.seenSetting = setting; if (!first && !this.opened) this.refresh(cx); }
@@ -923,6 +1039,15 @@ export class Graph {
       .on_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .on_hover((hovered, cx) => { if (!hovered) this.endDrag(cx); })
       .on_key_down((e, cx) => {
+        if (e.keystroke === "cmd-c" && this.copyDiff(cx)) { cx.stop_propagation(); return; }
+        // Backspace or Delete discards the ticked files (after the dialog).
+        if ((e.keystroke === "backspace" || e.keystroke === "delete") && this.checked?.size && this.details?.files) {
+          const files = this.details.files.filter((f) => this.checked.has(f.path));
+          if (files.length) { openDialog({ type: "discardFiles", files: files.map((f) => ({ path: f.path, untracked: Boolean(f.untracked) })) }, this.ctx); cx.stop_propagation(); return; }
+        }
+        if (this.fileKey(e, cx)) { cx.stop_propagation(); return; }
+        if (e.keystroke === "cmd-a" && this.diff?.rows) { this.diff.sel = { from: 0, to: this.diff.rows.length - 1 }; cx.stop_propagation(); cx.notify(); return; }
+        if (e.key === "escape" && this.checked?.size) { this.checked = new Set(); cx.stop_propagation(); cx.notify(); return; }
         if (e.key !== "escape" || !(this.selected || this.opened)) return;
         // Esc closes the dropdown, a diff, then the details, then goes back to the Manygit list.
         if (this.picking) this.picking = false; else if (this.diff) this.diff = null; else if (this.selected) { this.selected = null; this.details = null; } else this.back(cx);

@@ -266,6 +266,10 @@ export function dialogFor(action, ctx) {
       choice: { id: "mode", label: "Mode", value: "mixed", options: [
         { value: "mixed", label: "Mixed", detail: "Unstage everything, keep the changes" },
         { value: "hard", label: "Hard", detail: "Discard every change to tracked files", danger: true }] } };
+    case "discardFiles": {
+      const what = a.files.length === 1 ? a.files[0].path : `${a.files.length} files`, fresh = a.files.filter((f) => f.untracked).length;
+      return { title: "Discard changes", detail: `Discard every uncommitted change to ${what}, staged or not?${fresh ? ` ${fresh === a.files.length && fresh === 1 ? "It's untracked and will be deleted" : `${fresh} untracked ${fresh === 1 ? "file is" : "files are"} deleted`}.` : ""} This can't be undone.`, confirm: "Discard", danger: true };
+    }
     default: return null;
   }
 }
@@ -312,6 +316,7 @@ export function commandsFor(a, v = {}, ctx = {}) {
   if (["push", "pushTag"].includes(a.type) && (!refName(v.remote) || !ctx.remotes?.includes(v.remote))) throw new Error("Invalid remote");
   if (a.type === "reset" && !["soft", "mixed", "hard"].includes(v.mode)) throw new Error("Invalid reset mode");
   if (a.type === "resetUncommitted" && !["mixed", "hard"].includes(v.mode)) throw new Error("Invalid reset mode");
+  if (a.type === "discardFiles" && (!Array.isArray(a.files) || !a.files.length || a.files.some((f) => typeof f?.path !== "string" || !f.path))) throw new Error("Invalid paths");
   if (a.type === "commit" && !String(v.message ?? "").trim()) throw new Error("Empty commit message");
   const name = String(v.name ?? "").trim(), message = String(v.message ?? "").trim();
   switch (a.type) {
@@ -339,6 +344,11 @@ export function commandsFor(a, v = {}, ctx = {}) {
     case "pull": return [["pull", "--ff-only", "--quiet"]];
     case "stash": return [["stash", "push", ...(v.untracked ? ["--include-untracked"] : []), ...(message ? ["-m", message] : [])]];
     case "resetUncommitted": return [["reset", `--${v.mode}`, "HEAD"]];
+    // Back to HEAD in the index and the working tree; an untracked file is deleted.
+    case "discardFiles": {
+      const tracked = a.files.filter((f) => !f.untracked).map((f) => f.path), fresh = a.files.filter((f) => f.untracked).map((f) => f.path);
+      return [...(tracked.length ? [["restore", "--source=HEAD", "--staged", "--worktree", "--", ...tracked]] : []), ...(fresh.length ? [["clean", "-f", "--", ...fresh]] : [])];
+    }
     case "fetch": return [["fetch", "--all"]];
     default: throw new Error("Unknown Git action");
   }
@@ -367,6 +377,7 @@ export function doneText(a, v = {}) {
     case "pull": return `Pulled ${a.upstream}`;
     case "stash": return "Stashed uncommitted changes";
     case "resetUncommitted": return `Reset uncommitted changes (${v.mode})`;
+    case "discardFiles": return `Discarded changes to ${a.files.length === 1 ? a.files[0].path : `${a.files.length} files`}`;
     case "fetch": return "Fetched";
     default: return "Done";
   }

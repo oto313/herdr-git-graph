@@ -245,6 +245,15 @@ assert.ok(has(["stash", "list"], "wip"));
 sh(repo, "stash", "pop", "-q");
 ok(run({ type: "resetUncommitted" }, { mode: "hard" }));
 assert.equal(git(repo, ["status", "--porcelain"]).stdout, "?? new.txt\n", "hard reset keeps untracked files");
+// Discard one file: a staged edit, a staged new file, an untracked file; others stay.
+writeFileSync(join(repo, "three.txt"), "edited"); sh(repo, "add", "three.txt"); writeFileSync(join(repo, "two.txt"), "kept");
+writeFileSync(join(repo, "staged.txt"), "s"); sh(repo, "add", "staged.txt");
+ok(run({ type: "discardFiles", files: [{ path: "three.txt" }] }));
+ok(run({ type: "discardFiles", files: [{ path: "staged.txt" }, { path: "new.txt", untracked: true }] }));
+assert.throws(() => G.commandsFor({ type: "discardFiles", files: [] }), /Invalid paths/);
+assert.equal(git(repo, ["status", "--porcelain"]).stdout, " M two.txt\n", "only the discarded files went back");
+assert.ok(!existsSync(join(repo, "staged.txt")) && !existsSync(join(repo, "new.txt")));
+sh(repo, "checkout", "--", "two.txt"); writeFileSync(join(repo, "new.txt"), "new");
 // Commit: staging everything (untracked too), or only what's staged.
 assert.deepEqual(labelsIn(G.menuFor({ kind: "uncommitted" }, ctxOf())), ["Commit…", "Stash uncommitted changes…", "Reset uncommitted changes…", "Show in Changes panel"]);
 assert.match(G.validate({ type: "commit" }, { message: "  ", all: true }, ctxOf()), /empty/);
