@@ -2,7 +2,7 @@
 // commit) for the focused pane's repository, or `props.folder` when opened as
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, layout, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
@@ -158,6 +158,13 @@ export class Graph {
     // Herdr's agents per machine, for a row's "New … tab" (as its + menu lists them).
     this.agents = new Map();
     this.handle = cx.focus_handle();
+    // Find (Cmd/Ctrl+F): lines of the open diff, else commits by description, author, hash or label.
+    this.find = null; this.findCache = null; this.findFocused = false; this.listScroll = VirtualListScrollHandle.new();
+    this.findInput = InputState.new({ placeholder: "Find" });
+    this.findInput.on("change", (_e, cx) => { if (this.find) { this.find.at = 0; this.revealFind(); } cx.notify(); });
+    this.findInput.on("submit", (e, cx) => { this.stepFind(e?.shift ? -1 : 1); cx.notify(); });
+    this.findInput.on("focus", (_e, cx) => { this.findFocused = true; cx.notify(); });
+    this.findInput.on("blur", (_e, cx) => { this.findFocused = false; cx.notify(); });
     this.reset();
     this.refresh(cx);
     cx.timer.after(1500, (cx) => this.warm(cx));
@@ -561,7 +568,10 @@ export class Graph {
         let details;
         if (commit.uncommitted) {
           const numstat = this.head ? await git(["diff", "--no-renames", "--no-ext-diff", "--numstat", "HEAD"]) : { stdout: "" };
-          const stats = joinFiles(this.files.map((f) => `${f.status}\t${f.path}`).join("\n"), numstat.stdout);
+          // joinFiles builds new rows: carry over what status knew (untracked, staged), which the diff and discard need.
+          const known = new Map(this.files.map((f) => [f.path, f]));
+          const stats = joinFiles(this.files.map((f) => `${f.status}\t${f.path}`).join("\n"), numstat.stdout)
+            .map((f) => ({ ...f, untracked: Boolean(known.get(f.path)?.untracked), staged: Boolean(known.get(f.path)?.staged) }));
           details = { files: stats.slice(0, 500), more: Math.max(0, stats.length - 500) };
         } else {
           const args = fileArgs(commit);
@@ -643,18 +653,28 @@ export class Graph {
   row(i, t, colors, mono, width) {
     const commit = this.commits[i], row = this.rows[i], color = colors[row.lane % colors.length];
     // Merge commits are muted, as Git Graph does by default.
-    const fg = commit.uncommitted ? t.muted : commit.parents.length > 1 ? t.dim : t.foreground;
+    const fg = commit.uncommitted ? t.muted : commit.parents.length > 1 ? t.dim : t.foreground, found = this.findMark("commits", i);
+    // A cell's text; on a found row the find text is marked in it and the row gets a light tint. A match in
+    // none of the shown cells (a label, or the author in a narrow panel) has no mark, so its tint is stronger.
+    let shown = false;
+    const cell = (el, text) => {
+      const marked = found ? this.foundText(text, t, found === 2) : null;
+      if (marked) shown = true;
+      return marked ? el.flex().items_center().overflow_hidden().child(marked) : el.truncate().child(text);
+    };
+    const subject = cell(div().flex_1().min_w(0).text_color(fg).when(commit.head, (e) => e.font_semibold()), commit.subject);
+    const author = this.wide ? cell(div().w(this.cols.author).flex_none().text_color(t.muted), commit.uncommitted ? "*" : commit.author) : null;
+    const hash = this.wide ? cell(div().w(this.cols.hash).flex_none().font_family(mono).text_size(11).text_color(t.dim), commit.uncommitted ? "*" : commit.hash.slice(0, 8)) : null;
     return h_flex().id(`c-${commit.hash}`).w_full().h(this.rowH()).flex_none().pr(10).gap(LABEL.GAP).items_center().overflow_hidden()
-      .when(commit.head, (e) => e.bg(color + "14")).when(this.selected === commit.hash, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+      .when(commit.head, (e) => e.bg(color + "14")).when(this.selected === commit.hash, (e) => e.bg(t.selected))
+      .when(found > 0, (e) => e.bg(t.ansi3 + (shown ? (found === 2 ? "30" : "18") : (found === 2 ? "70" : "30")))).hover((s) => s.bg(t.hover))
       .child(this.graphCell(row, commit, colors, t, width))
       // Labels and description clip together, so many labels never push the fixed columns out.
       .child(h_flex().flex_1().min_w(0).h_full().gap(LABEL.GAP).items_center().overflow_hidden()
         .children(this.labels.get(commit.hash).map((l) => this.label(l, color, t, mono)))
-        .child(div().flex_1().min_w(0).truncate().text_color(fg).when(commit.head, (e) => e.font_semibold()).child(commit.subject)))
+        .child(subject))
       .child(div().w(this.cols.date).flex_none().text_right().truncate().text_color(t.dim).child(commit.uncommitted ? "*" : ago(commit.time)))
-      .when(this.wide, (e) => e
-        .child(div().w(this.cols.author).flex_none().truncate().text_color(t.muted).child(commit.uncommitted ? "*" : commit.author))
-        .child(div().w(this.cols.hash).flex_none().font_family(mono).text_size(11).text_color(t.dim).child(commit.uncommitted ? "*" : commit.hash.slice(0, 8))));
+      .when(this.wide, (e) => e.child(author).child(hash));
   }
 
   iconButton(id, glyph, label, tip, active, action, t) {
@@ -818,7 +838,7 @@ export class Graph {
         // Rows of a virtual list can't hold their own handlers: the list reports the row's key.
         .on_item_click((key, cx) => this.clicked(key, cx))
         .on_item_secondary_click((key, e, cx) => this.contextMenu(key, e, cx))
-        .size_full())
+        .track_scroll(this.listScroll).size_full())
       .child(Scrollbar.vertical(this.listId).viewport_from_layout().absolute().inset_0());
   }
 
@@ -934,6 +954,80 @@ export class Graph {
     return true;
   }
 
+  // ---- find
+  findScope() { return this.diff?.rows ? "diff" : "commits"; }
+  // The matching row numbers of the scope, kept until the text or the rows change.
+  findHits() {
+    const q = this.find ? this.findInput.value().trim().toLowerCase() : "";
+    const diff = this.findScope() === "diff", source = diff ? this.diff.rows : this.commits, c = this.findCache;
+    if (c && c.q === q && c.source === source) return c.hits;
+    const text = diff ? (r) => r.text : (r) => `${r.subject ?? ""}\n${r.author ?? ""}\n${r.hash ?? ""}\n${(r.refs ?? []).map((x) => x.name).join("\n")}`;
+    const hits = [];
+    if (q) source.forEach((r, i) => { if (text(r).toLowerCase().includes(q)) hits.push(i); });
+    this.findCache = { q, source, hits, set: new Set(hits) };
+    return hits;
+  }
+  // 0: no match, 1: a match, 2: the match Enter is on.
+  findMark(scope, i) {
+    if (!this.find || this.findScope() !== scope) return 0;
+    const hits = this.findHits();
+    if (!this.findCache.set.has(i)) return 0;
+    return hits[Math.min(this.find.at, hits.length - 1)] === i ? 2 : 1;
+  }
+  // A text with each occurrence of the find text marked (the one Enter is on stronger), or null without one.
+  // The pieces sit in a row; the one after the last mark takes the ellipsis.
+  foundText(text, t, strong) {
+    const q = this.findCache?.q, low = text.toLowerCase(), parts = [];
+    let from = 0;
+    for (let at = q ? low.indexOf(q) : -1; at >= 0; at = low.indexOf(q, from)) {
+      if (at > from) parts.push(div().flex_none().whitespace_nowrap().child(text.slice(from, at)));
+      parts.push(div().flex_none().whitespace_nowrap().rounded(2).bg(strong ? t.ansi3 : t.ansi3 + "50").when(strong, (e) => e.text_color(t.background))
+        .child(text.slice(at, at + q.length)));
+      from = at + q.length;
+    }
+    if (!parts.length) return null;
+    return h_flex().flex_1().min_w(0).overflow_hidden().children(parts).child(div().flex_1().min_w(0).truncate().child(text.slice(from)));
+  }
+  revealFind() {
+    const hits = this.findHits();
+    if (!hits.length) return;
+    const i = hits[Math.min(this.find.at, hits.length - 1)];
+    (this.findScope() === "diff" ? this.diffScroll : this.listScroll).scroll_to_item(i, "center");
+  }
+  stepFind(step) {
+    const hits = this.find ? this.findHits() : [];
+    if (!hits.length) return;
+    this.find.at = (Math.min(this.find.at, hits.length - 1) + step + hits.length) % hits.length;
+    this.revealFind();
+  }
+  openFind(cx) {
+    if (this.state !== "ready") return false;
+    this.find ??= { at: 0 };
+    this.findInput.focus();
+    cx.notify();
+    return true;
+  }
+  closeFind() {
+    this.find = null; this.findCache = null;
+    this.findInput.blur(); this.handle.focus();
+  }
+  findBar(t) {
+    const hits = this.findHits(), n = hits.length, at = n ? Math.min(this.find.at, n - 1) : -1;
+    const commits = this.findScope() === "commits", typed = Boolean(this.findInput.value().trim());
+    const button = (id, text, action) => div().id(id).w(22).h(22).flex_none().flex().items_center().justify_center().rounded(5).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(text);
+    return h_flex().id("graph-find").h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(11.5)
+      .child(div().flex_none().text_color(t.dim).child(commits ? "Find commits" : "Find in diff"))
+      .child(Input.new(this.findInput).flex_1().min_w(0).h(24).px(8).rounded(6).border_1().border_color(this.findFocused ? t.accent : t.input)
+        .bg(t.background).text_size(11.5).text_color(t.foreground))
+      // Commits are searched as far as the history is loaded.
+      .child(div().flex_none().text_color(typed && !n ? t.ansi1 : t.dim)
+        .child(!typed ? "" : n ? `${at + 1}/${n}` : commits && this.hasMore ? "None in loaded commits" : "No results"))
+      .child(button("graph-find-prev", "↑", (_e, cx) => { this.stepFind(-1); cx.notify(); }))
+      .child(button("graph-find-next", "↓", (_e, cx) => { this.stepFind(1); cx.notify(); }))
+      .child(button("graph-find-close", "×", (_e, cx) => { this.closeFind(); cx.notify(); }));
+  }
+
   diffSection(t, mono) {
     const rows = this.diff.rows;
     return v_flex().flex_1().min_h(0)
@@ -941,6 +1035,7 @@ export class Graph {
         .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.foreground).child(this.diff.path))
         .child(div().id("graph-diff-close").px(6).py(1).rounded(4).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.diff = null; cx.notify(); }).child("×")))
+      .when(Boolean(this.find && rows), (e) => e.child(this.findBar(t)))
       .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
         .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
         // Rows can't take handlers, so the list's box finds the line under the pointer.
@@ -955,11 +1050,15 @@ export class Graph {
 
   diffRow({ kind, number, text }, t, i) {
     const sel = this.diff?.sel, picked = Boolean(sel) && i >= Math.min(sel.from, sel.to) && i <= Math.max(sel.from, sel.to);
-    if (kind === "@") return div().w_full().px(12).h(DIFF_ROW).flex_none().truncate().bg(picked ? t.selection : t.raised).text_color(t.dim).child(text);
+    const found = this.findMark("diff", i), marked = found ? this.foundText(text, t, found === 2) : null;
+    // A found line: a light tint on the line, the found text itself marked.
+    const tint = t.ansi3 + (found === 2 ? "30" : "18");
+    if (kind === "@") return (marked ? h_flex().child(marked) : div().truncate().child(text)).w_full().px(12).h(DIFF_ROW).flex_none()
+      .bg(picked ? t.selection : found ? tint : t.raised).text_color(t.dim);
     return h_flex().w_full().h(DIFF_ROW).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
-      .when(picked, (e) => e.bg(t.selection))
+      .when(found > 0, (e) => e.bg(tint)).when(picked, (e) => e.bg(t.selection))
       .child(div().w(34).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_1().min_w(0).truncate().child(text));
+      .child(marked ?? div().flex_1().min_w(0).truncate().child(text));
   }
 
   // Whole-line selection in the diff: press a line, drag or Shift+click to extend, Cmd+C copies.
@@ -1039,6 +1138,10 @@ export class Graph {
       .on_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .on_hover((hovered, cx) => { if (!hovered) this.endDrag(cx); })
       .on_key_down((e, cx) => {
+        if (e.keystroke === "cmd-f" || e.keystroke === "ctrl-f") { if (this.openFind(cx)) cx.stop_propagation(); return; }
+        if (this.find && e.key === "escape") { this.closeFind(); cx.stop_propagation(); cx.notify(); return; }
+        // Typing in the find field: the panel's own keys (arrows, Backspace, Cmd+A) stay out of it.
+        if (this.findFocused) return;
         if (e.keystroke === "cmd-c" && this.copyDiff(cx)) { cx.stop_propagation(); return; }
         // Backspace or Delete discards the ticked files (after the dialog).
         if ((e.keystroke === "backspace" || e.keystroke === "delete") && this.checked?.size && this.details?.files) {
@@ -1064,7 +1167,8 @@ export class Graph {
       .child(this.header(t))
       .when(this.state === "workspace", (e) => e.child(this.workspaceList(t)))
       .when(Boolean(this.picking && this.workspace && this.opened), (e) => e.child(this.picker(t)))
-      .when(ready, (e) => e.child(this.toolbar(t)).child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
+      .when(ready, (e) => e.child(this.toolbar(t)).when(Boolean(this.find) && this.findScope() === "commits", (el) => el.child(this.findBar(t)))
+        .child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
         .when(Boolean(this.selected), (el) => el.child(this.detailsPane(t, mono))))
       .when(!ready && this.state !== "workspace", (e) => e.child(this.empty(t)));
   }
